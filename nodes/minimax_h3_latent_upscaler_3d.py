@@ -11,6 +11,7 @@ Minimax H3 Latent Upscaler - ComfyUI inference node (pure 3D conv version)
 - [新增] 支持子文件夹模型管理 (PR #30)
 - [新增] 强制卸载模型开关 (force_unload)
 - 3 resize modes: scale by multiplier / target dimensions / megapixels
+- crop_mode: stretch (default) / crop (center) / pad (solid black letterbox) for AR matching
 - Auto-detects model architecture (channels, blocks, temporal layout)
 """
 import torch
@@ -495,6 +496,15 @@ class MinimaxH3LatentUpscaler3D(io.ComfyNode):
                     ],
                 ),
 
+                io.Combo.Input(
+                    "crop_mode",
+                    options=["stretch", "crop", "pad"],
+                    default="stretch",
+                    tooltip="Aspect ratio handling when input and target latent dims differ: "
+                            "stretch (distort to exact size), crop (center-crop input to match target AR), "
+                            "pad (letterbox input with solid black to match target AR).",
+                ),
+
                 io.Int.Input("align", default=32, min=1, max=512, step=1,
                              tooltip="Pixel-space alignment. 32 is strictly recommended."),
 
@@ -516,7 +526,7 @@ class MinimaxH3LatentUpscaler3D(io.ComfyNode):
 
     @classmethod
     def execute(cls, latent: dict, model_name: str, mode: UpscaleConfig,
-                align: int, enable_temporal_chunking: bool, force_unload: bool,
+                crop_mode: str, align: int, enable_temporal_chunking: bool, force_unload: bool,
                 device: str, precision: str) -> io.NodeOutput:
 
         if model_name.startswith('('):
@@ -568,14 +578,65 @@ class MinimaxH3LatentUpscaler3D(io.ComfyNode):
         w_out = max(1, int(w_pixel_final // downsample))
         h_out = max(1, int(h_pixel_final // downsample))
 
+        # 2.5 Aspect-ratio handling (crop / pad) so model interpolate does not stretch
+        if crop_mode in ("crop", "pad") and (h_out != h_in or w_out != w_in):
+            target_ar = w_out / max(h_out, 1)
+            input_ar = w_in / max(h_in, 1)
+            # Only act when ARs meaningfully differ (avoids no-op rounding noise)
+            if abs(input_ar - target_ar) > 1e-6:
+                if crop_mode == "crop":
+                    if input_ar > target_ar:
+                        # too wide -> center-crop width
+                        new_w = max(1, int(round(h_in * target_ar)))
+                        if new_w < w_in:
+                            left = (w_in - new_w) // 2
+                            s = s[:, :, :, :, left:left + new_w].contiguous()
+                            w_in = new_w
+                    else:
+                        # too tall -> center-crop height
+                        new_h = max(1, int(round(w_in / target_ar)))
+                        if new_h < h_in:
+                            top = (h_in - new_h) // 2
+                            s = s[:, :, :, top:top + new_h, :].contiguous()
+                            h_in = new_h
+                else:  # pad
+                    if input_ar > target_ar:
+                        # too wide -> pad height (letterbox top/bottom)
+                        new_h = max(h_in, int(round(w_in / target_ar)))
+                        pad_total = new_h - h_in
+                        if pad_total > 0:
+                            pad_top = pad_total // 2
+                            pad_bot = pad_total - pad_top
+                            # F.pad order for (B,C,T,H,W): (W_l, W_r, H_t, H_b, T_f, T_b)
+                            s = F.pad(s, (0, 0, pad_top, pad_bot, 0, 0), mode="constant", value=0.0)
+                            h_in = new_h
+                    else:
+                        # too tall -> pad width (pillarbox left/right)
+                        new_w = max(w_in, int(round(h_in * target_ar)))
+                        pad_total = new_w - w_in
+                        if pad_total > 0:
+                            pad_left = pad_total // 2
+                            pad_right = pad_total - pad_left
+                            s = F.pad(s, (pad_left, pad_right, 0, 0, 0, 0), mode="constant", value=0.0)
+                            w_in = new_w
+
+                # Recompute effective_scale from the (possibly adjusted) input
+                effective_scale = (
+                    (w_out / max(w_in, 1) + h_out / max(h_in, 1)) / 2.0
+                )
+
         if effective_scale < 1.0 and (w_out < w_in or h_out < h_in):
             raise ValueError("This model only supports upscaling (effective scale >= 1.0).")
 
         if w_out == w_in and h_out == h_in:
-            return io.NodeOutput(latent)
+            # After crop/pad we may have changed s; return the adjusted latent if dims now match
+            if was_4d:
+                s = s.squeeze(2)
+            out = s.to(device="cpu", dtype=orig_dtype, non_blocking=True)
+            return io.NodeOutput({"samples": out})
 
         print(f"[MinimaxH3-3D] Latent {w_in}x{h_in} -> {w_out}x{h_out} | "
-              f"Pixels {w_out * downsample}x{h_out * downsample} | scale={effective_scale:.3f}")
+              f"Pixels {w_out * downsample}x{h_out * downsample} | scale={effective_scale:.3f} | crop_mode={crop_mode}")
 
         # 3. Inference
         model = load_model(model_name, dev, precision)
